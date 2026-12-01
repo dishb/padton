@@ -18,6 +18,7 @@ except ImportError:
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from vosk import Model, KaldiRecognizer, SetLogLevel
 
 # ============================================================
 # CONFIGURATION
@@ -36,12 +37,23 @@ ALSA_MIC_DEVICE = "plughw:3,0"
 ALSA_SPEAKER_DEVICE = "plughw:4,0"
 
 VOSK_SAMPLE_RATE = 16000
+VOSK_MODEL_PATH = Path(os.getenv("VOSK_MODEL_PATH", str(BASE_DIR / "vosk-model-small-en-us-0.15")))
 CHUNK_SIZE = 4000
 MAX_LISTEN_SECONDS = 20
 MAX_HISTORY_MESSAGES = 12
 
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
+
+if not VOSK_MODEL_PATH.exists():
+    raise RuntimeError(
+        f"Vosk model directory not found: {VOSK_MODEL_PATH}. "
+        "Download a Vosk model and set VOSK_MODEL_PATH or place it beside this script."
+    )
+
+SetLogLevel(-1)  # Suppress Vosk/Kaldi informational logs
+print(f"Loading Vosk model from: {VOSK_MODEL_PATH}")
+vosk_model = Model(str(VOSK_MODEL_PATH))
 
 # ============================================================
 # AUDIO HELPERS
@@ -136,45 +148,47 @@ conversation_history = []
 
 
 # ============================================================
-# SPEECH TO TEXT - GEMINI 3.5 TRANSCRIBE
+# SPEECH TO TEXT - VOSK (OFFLINE)
 # ============================================================
 def transcribe_audio(audio_path):
-    """
-    Transcribe a WAV file using the dedicated Gemini 3.5 Transcribe model.
-    """
-
-    print("Uploading audio to Gemini 3.5 Transcribe...")
+    """Transcribe a mono, 16 kHz WAV file locally using Vosk."""
+    print("Transcribing audio with Vosk (offline)...")
 
     try:
-        # Upload the recorded WAV file
-        audio_file = client.files.upload(file=audio_path)
+        with wave.open(audio_path, "rb") as wav_file:
+            if wav_file.getnchannels() != 1:
+                raise ValueError("Vosk input WAV must be mono (1 channel).")
+            if wav_file.getsampwidth() != 2:
+                raise ValueError("Vosk input WAV must be 16-bit PCM.")
+            sample_rate = wav_file.getframerate()
 
-        # Run dedicated transcription model
-        interaction = client.interactions.create(
-            model="gemini-3.5-transcribe",
-            input=[
-                {
-                    "type": "audio",
-                    "uri": audio_file.uri,
-                    "mime_type": audio_file.mime_type,
-                }
-            ],
-        )
+            recognizer = KaldiRecognizer(vosk_model, sample_rate)
+            recognizer.SetWords(False)
+            results = []
 
-        transcript = interaction.output_text
+            while True:
+                data = wav_file.readframes(4000)
+                if not data:
+                    break
+                if recognizer.AcceptWaveform(data):
+                    result = json.loads(recognizer.Result())
+                    if result.get("text"):
+                        results.append(result["text"])
 
+            final_result = json.loads(recognizer.FinalResult())
+            if final_result.get("text"):
+                results.append(final_result["text"])
+
+        transcript = " ".join(results).strip()
         if not transcript:
-            print("Gemini returned an empty transcription.")
+            print("Vosk returned an empty transcription.")
             return ""
 
-        transcript = transcript.strip()
-
-        print("Gemini transcription complete.")
-
+        print("Vosk transcription complete.")
         return transcript
 
     except Exception as error:
-        print("Gemini transcription error:", error)
+        print("Vosk transcription error:", error)
         return None
 
 
@@ -195,8 +209,8 @@ def listen():
     transcript = ""
 
     # Voice activity detection settings
-    SPEECH_START_RMS = 400
-    SILENCE_RMS = 300
+    SPEECH_START_RMS = 500
+    SILENCE_RMS = 400
     END_SILENCE_SECONDS = 1.2
     START_TIMEOUT_SECONDS = 8
     PRE_ROLL_CHUNKS = 2
@@ -410,7 +424,7 @@ def listen():
 
         print(
             f"Recorded {duration_seconds:.1f} seconds. "
-            "Transcribing with Gemini..."
+            "Transcribing with Vosk..."
         )
 
         # ----------------------------------------------------
@@ -634,7 +648,7 @@ def main():
     print("\n====================================")
     print("          Padton THE BEAR")
     print("====================================")
-    print("STT: Gemini (cloud)")
+    print("STT: Vosk (offline)")
     print("LLM:", GEMINI_MODEL)
     print("TTS:", GEMINI_TTS_MODEL, "(cloud)")
     print("Microphone:", ALSA_MIC_DEVICE)
