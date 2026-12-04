@@ -1,11 +1,7 @@
-import base64
-import json
+import asyncio
 import os
 import shutil
 import subprocess
-import tempfile
-import time
-import wave
 from pathlib import Path
 
 import pyaudio
@@ -18,7 +14,6 @@ except ImportError:
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from vosk import Model, KaldiRecognizer, SetLogLevel
 
 # ============================================================
 # CONFIGURATION
@@ -27,33 +22,21 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-GEMINI_TTS_MODEL = os.getenv("GEMINI_TTS_MODEL", "gemini-3.8-flash-lite-tts")
-GEMINI_TTS_VOICE = os.getenv("GEMINI_TTS_VOICE", "Kore")
-GEMINI_TTS_SAMPLE_RATE = 24000
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Kore")
+GEMINI_INPUT_SAMPLE_RATE = 16000
+GEMINI_OUTPUT_SAMPLE_RATE = 24000
 
 # Confirmed working ALSA devices on this Raspberry Pi:
 ALSA_MIC_DEVICE = "plughw:3,0"
 ALSA_SPEAKER_DEVICE = "plughw:4,0"
 
-VOSK_SAMPLE_RATE = 16000
-VOSK_MODEL_PATH = Path(os.getenv("VOSK_MODEL_PATH", str(BASE_DIR / "vosk-model-small-en-us-0.15")))
-CHUNK_SIZE = 4000
-MAX_LISTEN_SECONDS = 20
-MAX_HISTORY_MESSAGES = 12
+# 1024 samples at 16 kHz is 64 ms of audio.
+CHUNK_SIZE = 1024
+AUDIO_QUEUE_MAX_CHUNKS = 50
 
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
-
-if not VOSK_MODEL_PATH.exists():
-    raise RuntimeError(
-        f"Vosk model directory not found: {VOSK_MODEL_PATH}. "
-        "Download a Vosk model and set VOSK_MODEL_PATH or place it beside this script."
-    )
-
-SetLogLevel(-1)  # Suppress Vosk/Kaldi informational logs
-print(f"Loading Vosk model from: {VOSK_MODEL_PATH}")
-vosk_model = Model(str(VOSK_MODEL_PATH))
 
 # ============================================================
 # AUDIO HELPERS
@@ -84,6 +67,19 @@ def show_audio_devices():
             )
     finally:
         audio.terminate()
+
+
+def queue_latest(queue, data):
+    """Keep microphone data current rather than building a latency backlog."""
+    if queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        queue.put_nowait(data)
+    except asyncio.QueueFull:
+        pass
 
 
 # ============================================================
@@ -135,172 +131,46 @@ print("Connecting to Gemini...")
 
 client = genai.Client(
     api_key=GEMINI_API_KEY,
-    http_options={"api_version": "v1beta"}
+    http_options={"api_version": "v1beta"},
 )
 
-generation_config = types.GenerateContentConfig(
-    system_instruction=SYSTEM_PROMPT,
-    temperature=0.7,
-    max_output_tokens=150,
-)
-
-conversation_history = []
-
-
 # ============================================================
-# SPEECH TO TEXT - VOSK (OFFLINE)
+# LIVE MICROPHONE CAPTURE
 # ============================================================
-def transcribe_audio(audio_path):
-    """Transcribe a mono, 16 kHz WAV file locally using Vosk."""
-    print("Transcribing audio with Vosk (offline)...")
-
-    try:
-        with wave.open(audio_path, "rb") as wav_file:
-            if wav_file.getnchannels() != 1:
-                raise ValueError("Vosk input WAV must be mono (1 channel).")
-            if wav_file.getsampwidth() != 2:
-                raise ValueError("Vosk input WAV must be 16-bit PCM.")
-            sample_rate = wav_file.getframerate()
-
-            recognizer = KaldiRecognizer(vosk_model, sample_rate)
-            recognizer.SetWords(False)
-            results = []
-
-            while True:
-                data = wav_file.readframes(4000)
-                if not data:
-                    break
-                if recognizer.AcceptWaveform(data):
-                    result = json.loads(recognizer.Result())
-                    if result.get("text"):
-                        results.append(result["text"])
-
-            final_result = json.loads(recognizer.FinalResult())
-            if final_result.get("text"):
-                results.append(final_result["text"])
-
-        transcript = " ".join(results).strip()
-        if not transcript:
-            print("Vosk returned an empty transcription.")
-            return ""
-
-        print("Vosk transcription complete.")
-        return transcript
-
-    except Exception as error:
-        print("Vosk transcription error:", error)
-        return None
-
-
-# ============================================================
-# RECORD AUDIO
-# ============================================================
-def listen():
-    """
-    Record one complete utterance to a temporary WAV file.
-    Send the completed WAV to Gemini for transcription.
-    Delete the temporary WAV afterward.
-    """
-
+async def capture_audio(audio_queue):
+    """Continuously capture microphone PCM and queue it for Gemini."""
     audio = None
     stream = None
     pulse_process = None
-    temp_audio_path = None
-    transcript = ""
-
-    # Voice activity detection settings
-    SPEECH_START_RMS = 500
-    SILENCE_RMS = 400
-    END_SILENCE_SECONDS = 1.2
-    START_TIMEOUT_SECONDS = 8
-    PRE_ROLL_CHUNKS = 2
-
-    print("\nPadton is listening...")
 
     try:
-        pcm_chunks = []
-        pre_roll = []
-        speech_started = False
-        silence_duration = 0.0
-        listen_started = time.monotonic()
-
-        # ----------------------------------------------------
-        # PULSEAUDIO / PIPEWIRE RECORDING
-        # ----------------------------------------------------
         if pulse_audio_available() and shutil.which("parec"):
-
-            print("Recording from PulseAudio/PipeWire default microphone...")
-
-            pulse_process = subprocess.Popen(
-                [
-                    "parec",
-                    "--device=@DEFAULT_SOURCE@",
-                    "--format=s16le",
-                    "--rate=16000",
-                    "--channels=1",
-                    "--raw",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+            print("Streaming microphone from PulseAudio/PipeWire...")
+            pulse_process = await asyncio.create_subprocess_exec(
+                "parec",
+                "--device=@DEFAULT_SOURCE@",
+                "--format=s16le",
+                "--rate=16000",
+                "--channels=1",
+                "--raw",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
             )
 
             bytes_per_chunk = CHUNK_SIZE * 2
-            chunk_seconds = CHUNK_SIZE / VOSK_SAMPLE_RATE
-
-            while time.monotonic() - listen_started < MAX_LISTEN_SECONDS:
-
-                data = pulse_process.stdout.read(bytes_per_chunk)
-
+            while True:
+                data = await pulse_process.stdout.read(bytes_per_chunk)
                 if not data:
-                    break
+                    raise RuntimeError("PulseAudio microphone stream ended.")
+                queue_latest(audio_queue, data)
 
-                if not speech_started:
-                    pre_roll.append(data)
-
-                    if len(pre_roll) > PRE_ROLL_CHUNKS:
-                        pre_roll.pop(0)
-
-                rms = audioop.rms(data, 2)
-
-                if not speech_started:
-
-                    if rms >= SPEECH_START_RMS:
-                        speech_started = True
-                        pcm_chunks.extend(pre_roll)
-                        pre_roll.clear()
-
-                        print("Speech detected; recording...")
-
-                    elif time.monotonic() - listen_started >= START_TIMEOUT_SECONDS:
-                        break
-
-                else:
-
-                    pcm_chunks.append(data)
-
-                    if rms < SILENCE_RMS:
-                        silence_duration += chunk_seconds
-                    else:
-                        silence_duration = 0.0
-
-                    if silence_duration >= END_SILENCE_SECONDS:
-                        break
-
-        # ----------------------------------------------------
-        # ALSA FALLBACK RECORDING
-        # ----------------------------------------------------
         else:
-
-            print(f"Recording from ALSA microphone: {ALSA_MIC_DEVICE}")
-
+            print(f"Streaming microphone from ALSA: {ALSA_MIC_DEVICE}")
             audio = pyaudio.PyAudio()
 
             input_device_index = None
-
             for index in range(audio.get_device_count()):
-
                 info = audio.get_device_info_by_index(index)
-
                 if (
                     info.get("maxInputChannels", 0) > 0
                     and "USB Composite Device" in info["name"]
@@ -309,13 +179,10 @@ def listen():
                     break
 
             if input_device_index is None:
-                raise RuntimeError(
-                    "Could not find the USB Composite Device microphone."
-                )
+                input_device_index = int(audio.get_default_input_device_info()["index"])
 
             device_info = audio.get_device_info_by_index(input_device_index)
             input_sample_rate = int(device_info["defaultSampleRate"])
-
             stream = audio.open(
                 format=pyaudio.paInt16,
                 channels=1,
@@ -324,391 +191,292 @@ def listen():
                 input_device_index=input_device_index,
                 frames_per_buffer=CHUNK_SIZE,
             )
-
             print("Microphone:", device_info["name"])
 
             resample_state = None
-            chunk_seconds = CHUNK_SIZE / input_sample_rate
-
-            while time.monotonic() - listen_started < MAX_LISTEN_SECONDS:
-
-                raw_data = stream.read(
+            while True:
+                raw_data = await asyncio.to_thread(
+                    stream.read,
                     CHUNK_SIZE,
                     exception_on_overflow=False,
                 )
 
-                if input_sample_rate != VOSK_SAMPLE_RATE:
-
+                if input_sample_rate != GEMINI_INPUT_SAMPLE_RATE:
                     data, resample_state = audioop.ratecv(
                         raw_data,
                         2,
                         1,
                         input_sample_rate,
-                        VOSK_SAMPLE_RATE,
+                        GEMINI_INPUT_SAMPLE_RATE,
                         resample_state,
                     )
-
                 else:
                     data = raw_data
 
-                if not data:
-                    continue
+                if data:
+                    queue_latest(audio_queue, data)
 
-                if not speech_started:
-
-                    pre_roll.append(data)
-
-                    if len(pre_roll) > PRE_ROLL_CHUNKS:
-                        pre_roll.pop(0)
-
-                rms = audioop.rms(data, 2)
-
-                if not speech_started:
-
-                    if rms >= SPEECH_START_RMS:
-
-                        speech_started = True
-                        pcm_chunks.extend(pre_roll)
-                        pre_roll.clear()
-
-                        print("Speech detected; recording...")
-
-                    elif time.monotonic() - listen_started >= START_TIMEOUT_SECONDS:
-                        break
-
-                else:
-
-                    pcm_chunks.append(data)
-
-                    silence_chunk_seconds = (
-                        len(data) / (2 * VOSK_SAMPLE_RATE)
-                    )
-
-                    if rms < SILENCE_RMS:
-                        silence_duration += silence_chunk_seconds
-                    else:
-                        silence_duration = 0.0
-
-                    if silence_duration >= END_SILENCE_SECONDS:
-                        break
-
-        # ----------------------------------------------------
-        # CHECK IF SPEECH WAS CAPTURED
-        # ----------------------------------------------------
-        if not speech_started or not pcm_chunks:
-
-            print("No speech detected.")
-            return ""
-
-        # ----------------------------------------------------
-        # SAVE RECORDING TO TEMPORARY WAV
-        # ----------------------------------------------------
-        with tempfile.NamedTemporaryFile(
-            suffix=".wav",
-            delete=False,
-        ) as temp:
-
-            temp_audio_path = temp.name
-
-        with wave.open(temp_audio_path, "wb") as wav_file:
-
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(VOSK_SAMPLE_RATE)
-
-            wav_file.writeframes(b"".join(pcm_chunks))
-
-        duration_seconds = sum(
-            len(chunk) for chunk in pcm_chunks
-        ) / (2 * VOSK_SAMPLE_RATE)
-
-        print(
-            f"Recorded {duration_seconds:.1f} seconds. "
-            "Transcribing with Vosk..."
-        )
-
-        # ----------------------------------------------------
-        # TRANSCRIBE COMPLETED AUDIO WITH GEMINI
-        # ----------------------------------------------------
-        transcript = transcribe_audio(temp_audio_path)
-
-    except Exception as error:
-
-        print("\nMicrophone/transcription error:", error)
-        return None
-
+    except asyncio.CancelledError:
+        raise
     finally:
-
         if stream is not None:
             stream.stop_stream()
             stream.close()
-
         if audio is not None:
             audio.terminate()
-
         if pulse_process is not None:
-
             pulse_process.terminate()
-
             try:
-                pulse_process.wait(timeout=2)
-
-            except subprocess.TimeoutExpired:
-
+                await asyncio.wait_for(pulse_process.wait(), timeout=2)
+            except asyncio.TimeoutError:
                 pulse_process.kill()
-                pulse_process.wait()
+                await pulse_process.wait()
 
-            if pulse_process.stdout:
-                pulse_process.stdout.close()
 
-        # Delete temporary recording
-        if temp_audio_path and os.path.exists(temp_audio_path):
-
-            try:
-                os.remove(temp_audio_path)
-                print("Temporary audio file deleted.")
-
-            except OSError as error:
-
-                print(
-                    "Warning: could not delete temporary audio file:",
-                    error,
-                )
-
-    if transcript:
-        print("\nChild:", transcript)
-
-    elif transcript == "":
-        print("No speech recognized.")
-
-    return transcript
+async def send_microphone_audio(session, audio_queue):
+    """Send microphone chunks to Gemini as they are captured."""
+    print("Microphone audio is streaming to Gemini Live.")
+    while True:
+        data = await audio_queue.get()
+        await session.send_realtime_input(
+            audio=types.Blob(
+                data=data,
+                mime_type=f"audio/pcm;rate={GEMINI_INPUT_SAMPLE_RATE}",
+            )
+        )
 
 
 # ============================================================
-# GEMINI RESPONSE
+# LIVE AUDIO PLAYBACK
 # ============================================================
-def generate_response(user_text):
+def start_speaker_process():
+    """Start a raw-PCM playback process that accepts audio on stdin."""
+    if pulse_audio_available() and shutil.which("paplay"):
+        try:
+            return subprocess.Popen(
+                [
+                    "paplay",
+                    "--raw",
+                    "--format=s16le",
+                    f"--rate={GEMINI_OUTPUT_SAMPLE_RATE}",
+                    "--channels=1",
+                    "--device=@DEFAULT_SINK@",
+                ],
+                stdin=subprocess.PIPE,
+                bufsize=0,
+            )
+        except Exception as error:
+            print("PulseAudio playback could not start; trying ALSA:", error)
 
-    global conversation_history
+    print(f"Streaming audio to USB speaker ({ALSA_SPEAKER_DEVICE})...")
+    return subprocess.Popen(
+        [
+            "aplay",
+            "-q",
+            "-D",
+            ALSA_SPEAKER_DEVICE,
+            "-t",
+            "raw",
+            "-f",
+            "S16_LE",
+            "-r",
+            str(GEMINI_OUTPUT_SAMPLE_RATE),
+            "-c",
+            "1",
+        ],
+        stdin=subprocess.PIPE,
+        bufsize=0,
+    )
 
-    print("\nPadton is thinking...")
 
+async def play_audio(audio_queue):
+    """Play Gemini's audio chunks immediately instead of waiting for a full reply."""
+    speaker_process = None
     try:
-
-        conversation_history.append(
-            {"role": "user", "parts": [{"text": user_text}]}
-        )
-
-        conversation_history = conversation_history[-MAX_HISTORY_MESSAGES:]
-
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=conversation_history,
-            config=generation_config,
-        )
-
-        answer = response.text
-
-        if not answer:
-            raise ValueError("Gemini returned an empty response.")
-
-        answer = answer.strip()
-
-        conversation_history.append(
-            {"role": "model", "parts": [{"text": answer}]}
-        )
-
-        conversation_history = conversation_history[-MAX_HISTORY_MESSAGES:]
-
-        print("\nPadton:", answer)
-
-        return answer
-
-    except Exception as error:
-
-        print("Gemini API error:", error)
-
-        if conversation_history and conversation_history[-1]["role"] == "user":
-            conversation_history.pop()
-
-        return (
-            "Oh no! My teddy bear brain needs a little rest. "
-            "Can you ask me again?"
-        )
-
-
-# ============================================================
-# TEXT TO SPEECH
-# ============================================================
-def speak(text):
-
-    """Generate Padton's speech with Gemini TTS and play the WAV audio."""
-
-    print("\nPadton is speaking (Gemini TTS)...")
-
-    temp_file = None
-
-    try:
-
-        interaction = client.interactions.create(
-            model=GEMINI_TTS_MODEL,
-            input=[
-                {
-                    "type": "user_input",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": text,
-                            "annotations": [
-                                {
-                                    "type": "speech_metadata",
-                                    "style": (
-                                        "Warm, cheerful, gentle teddy bear speaking "
-                                        "to a young child; expressive, playful delivery, "
-                                        "clear pronunciation, and a natural pace."
-                                    ),
-                                }
-                            ],
-                        }
-                    ],
-                }
-            ],
-            response_format={"type": "audio"},
-            generation_config={
-                "speech_config": [{"voice": GEMINI_TTS_VOICE}]
-            },
-        )
-
-        audio_data = getattr(interaction, "output_audio", None)
-
-        audio_data = (
-            getattr(audio_data, "data", None)
-            if audio_data
-            else None
-        )
-
-        if not audio_data:
-            raise RuntimeError("Gemini TTS returned no audio data.")
-
-        audio_bytes = base64.b64decode(audio_data)
-
-        with tempfile.NamedTemporaryFile(
-            suffix=".wav",
-            delete=False,
-        ) as temp:
-
-            temp_file = temp.name
-            temp.write(audio_bytes)
-
-        # PulseAudio / PipeWire playback
-        if pulse_audio_available() and shutil.which("paplay"):
-
-            try:
-
-                subprocess.run(
-                    ["paplay", "--device=@DEFAULT_SINK@", temp_file],
-                    check=True,
-                    timeout=90,
-                )
-
-                return
-
-            except Exception as error:
-
-                print(
-                    "PulseAudio playback failed; "
-                    "trying USB ALSA speaker:",
-                    error,
-                )
-
-        # ALSA fallback
-        print(f"Playing through USB speaker ({ALSA_SPEAKER_DEVICE})...")
-
-        subprocess.run(
-            ["aplay", "-q", "-D", ALSA_SPEAKER_DEVICE, temp_file],
-            check=True,
-            timeout=90,
-        )
-
-    except Exception as error:
-
-        print("Gemini TTS/speaker error:", error)
-
+        speaker_process = start_speaker_process()
+        while True:
+            audio_chunk = await audio_queue.get()
+            if audio_chunk is None:
+                break
+            if speaker_process.poll() is not None:
+                raise RuntimeError("Speaker playback process stopped unexpectedly.")
+            await asyncio.to_thread(speaker_process.stdin.write, audio_chunk)
     finally:
+        if speaker_process is not None:
+            if speaker_process.stdin:
+                speaker_process.stdin.close()
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(speaker_process.wait), timeout=3
+                )
+            except asyncio.TimeoutError:
+                speaker_process.kill()
+                await asyncio.to_thread(speaker_process.wait)
 
-        if temp_file and os.path.exists(temp_file):
-            os.remove(temp_file)
+
+# ============================================================
+# GEMINI LIVE RESPONSE RECEIVER
+# ============================================================
+async def receive_live_responses(
+    session,
+    audio_queue,
+    exit_requested,
+    farewell_started,
+    farewell_complete,
+):
+    """Receive transcripts and enqueue generated audio as soon as it arrives."""
+    exit_commands = {
+        "goodbye",
+        "bye bye",
+        "bye padton",
+        "stop talking",
+        "go to sleep",
+    }
+
+    while True:
+        input_text = ""
+        output_text = ""
+
+        async for response in session.receive():
+            content = response.server_content
+            if not content:
+                continue
+
+            if content.input_transcription:
+                input_text += content.input_transcription.text or ""
+
+            if content.output_transcription:
+                output_text += content.output_transcription.text or ""
+
+            if content.model_turn:
+                for part in content.model_turn.parts:
+                    if part.inline_data and part.inline_data.data:
+                        await audio_queue.put(part.inline_data.data)
+
+            if content.interrupted:
+                # Discard queued audio from a response that was interrupted.
+                while not audio_queue.empty():
+                    try:
+                        audio_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+
+            if content.turn_complete:
+                break
+
+        if input_text.strip():
+            print("\nChild:", input_text.strip())
+
+        if output_text.strip():
+            print("\nPadton:", output_text.strip())
+
+        normalized_text = input_text.lower().strip().rstrip(".!?")
+        if normalized_text in exit_commands and not farewell_started.is_set():
+            exit_requested.set()
+
+        if farewell_started.is_set():
+            farewell_complete.set()
 
 
 # ============================================================
 # MAIN CONVERSATION LOOP
 # ============================================================
-def main():
-
+async def run_conversation():
     print("\n====================================")
     print("          Padton THE BEAR")
     print("====================================")
-    print("STT: Vosk (offline)")
-    print("LLM:", GEMINI_MODEL)
-    print("TTS:", GEMINI_TTS_MODEL, "(cloud)")
+    print("Model:", GEMINI_LIVE_MODEL, "(live audio input and output)")
+    print("Voice:", GEMINI_LIVE_VOICE)
     print("Microphone:", ALSA_MIC_DEVICE)
     print("Speaker:", ALSA_SPEAKER_DEVICE)
     print("====================================")
 
     show_audio_devices()
 
-    speak("Hello there, friend! I'm Padton the Bear!")
+    live_config = {
+        "response_modalities": ["AUDIO"],
+        "system_instruction": SYSTEM_PROMPT,
+        "speech_config": {
+            "voice_config": {
+                "prebuilt_voice_config": {
+                    "voice_name": GEMINI_LIVE_VOICE,
+                }
+            }
+        },
+        "input_audio_transcription": {},
+        "output_audio_transcription": {},
+    }
 
-    while True:
+    audio_queue = asyncio.Queue(maxsize=AUDIO_QUEUE_MAX_CHUNKS)
+    output_audio_queue = asyncio.Queue()
+    exit_requested = asyncio.Event()
+    farewell_started = asyncio.Event()
+    farewell_complete = asyncio.Event()
+
+    async with client.aio.live.connect(
+        model=GEMINI_LIVE_MODEL,
+        config=live_config,
+    ) as session:
+        capture_task = asyncio.create_task(capture_audio(audio_queue))
+        send_task = asyncio.create_task(send_microphone_audio(session, audio_queue))
+        receive_task = asyncio.create_task(
+            receive_live_responses(
+                session,
+                output_audio_queue,
+                exit_requested,
+                farewell_started,
+                farewell_complete,
+            )
+        )
+        playback_task = asyncio.create_task(play_audio(output_audio_queue))
 
         try:
+            await session.send_realtime_input(
+                text="Hello there, friend! I'm Padton the Bear!"
+            )
+            await exit_requested.wait()
 
-            user_text = listen()
+            # Stop microphone transmission before sending the goodbye message.
+            capture_task.cancel()
+            send_task.cancel()
+            await asyncio.gather(capture_task, send_task, return_exceptions=True)
 
-            if user_text is None:
-
-                print("Microphone unavailable. Retrying in 5 seconds...")
-                time.sleep(5)
-                continue
-
-            if not user_text:
-
-                time.sleep(1)
-                continue
-
-            normalized_text = user_text.lower().strip()
-
-            exit_commands = [
-                "goodbye",
-                "bye bye",
-                "bye padton",
-                "stop talking",
-                "go to sleep",
-            ]
-
-            if normalized_text in exit_commands:
-
-                speak(
-                    "Goodbye, friend! Have a wonderful day! Happy holidays!"
-                )
-
-                break
-
-            answer = generate_response(user_text)
-
-            speak(answer)
+            farewell_started.set()
+            await session.send_realtime_input(
+                text="Say: Goodbye, friend! Have a wonderful day! Happy holidays!"
+            )
+            try:
+                await asyncio.wait_for(farewell_complete.wait(), timeout=20)
+            except asyncio.TimeoutError:
+                print("Timed out waiting for Padton's goodbye response.")
 
         except KeyboardInterrupt:
-
             print("\nPadton is shutting down.")
-            break
-
-        except Exception as error:
-
-            print("\nUnexpected error:", error)
-            time.sleep(2)
+        finally:
+            for task in (capture_task, send_task, receive_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(
+                capture_task,
+                send_task,
+                receive_task,
+                return_exceptions=True,
+            )
+            await output_audio_queue.put(None)
+            try:
+                await asyncio.wait_for(playback_task, timeout=5)
+            except asyncio.TimeoutError:
+                playback_task.cancel()
+                await asyncio.gather(playback_task, return_exceptions=True)
 
     print("Padton has shut down.")
+
+
+def main():
+    try:
+        asyncio.run(run_conversation())
+    except KeyboardInterrupt:
+        print("\nPadton is shutting down.")
 
 
 if __name__ == "__main__":
