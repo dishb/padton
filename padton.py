@@ -22,14 +22,14 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
-GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE", "Kore")
+GEMINI_LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL")
+GEMINI_LIVE_VOICE = os.getenv("GEMINI_LIVE_VOICE")
 GEMINI_INPUT_SAMPLE_RATE = 16000
 GEMINI_OUTPUT_SAMPLE_RATE = 24000
 
 # Confirmed working ALSA devices on this Raspberry Pi:
-ALSA_MIC_DEVICE = "plughw:3,0"
-ALSA_SPEAKER_DEVICE = "plughw:4,0"
+ALSA_MIC_DEVICE = "plughw:4,0"
+ALSA_SPEAKER_DEVICE = "plughw:3,0"
 
 # 1024 samples at 16 kHz is 64 ms of audio.
 CHUNK_SIZE = 1024
