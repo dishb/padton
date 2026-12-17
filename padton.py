@@ -14,6 +14,14 @@ except ImportError:
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from gpiozero import OutputDevice
+from time import sleep
+import threading
+
+def toggle_move():
+    relay = OutputDevice(17)
+    sleep(0.5)
+    relay.on()
 
 # ============================================================
 # CONFIGURATION
@@ -290,29 +298,56 @@ def start_speaker_process():
 
 
 async def play_audio(audio_queue):
-    """Play Gemini's audio chunks immediately instead of waiting for a full reply."""
+    """Play Gemini audio and signal when each response has finished playing."""
     speaker_process = None
+
     try:
-        speaker_process = start_speaker_process()
         while True:
             audio_chunk = await audio_queue.get()
-            if audio_chunk is None:
-                break
-            if speaker_process.poll() is not None:
-                raise RuntimeError("Speaker playback process stopped unexpectedly.")
-            await asyncio.to_thread(speaker_process.stdin.write, audio_chunk)
+
+            try:
+                # Application shutdown
+                if audio_chunk is None:
+                    break
+
+                # End of this response: drain speaker playback
+                if audio_chunk == b"":
+                    if speaker_process is not None:
+                        speaker_process.stdin.close()
+                        await asyncio.to_thread(speaker_process.wait)
+                        speaker_process = None
+                    continue
+
+                # Start speaker only when actual audio arrives
+                if speaker_process is None:
+                    speaker_process = start_speaker_process()
+
+                if speaker_process.poll() is not None:
+                    raise RuntimeError(
+                        "Speaker playback process stopped unexpectedly."
+                    )
+
+                await asyncio.to_thread(
+                    speaker_process.stdin.write,
+                    audio_chunk
+                )
+
+            finally:
+                audio_queue.task_done()
+
     finally:
         if speaker_process is not None:
-            if speaker_process.stdin:
+            if speaker_process.stdin and not speaker_process.stdin.closed:
                 speaker_process.stdin.close()
+
             try:
                 await asyncio.wait_for(
-                    asyncio.to_thread(speaker_process.wait), timeout=3
+                    asyncio.to_thread(speaker_process.wait),
+                    timeout=5
                 )
             except asyncio.TimeoutError:
                 speaker_process.kill()
                 await asyncio.to_thread(speaker_process.wait)
-
 
 # ============================================================
 # GEMINI LIVE RESPONSE RECEIVER
@@ -324,21 +359,24 @@ async def receive_live_responses(
     farewell_started,
     farewell_complete,
 ):
-    """Receive transcripts and enqueue generated audio as soon as it arrives."""
+    """Receive Gemini responses and synchronize bear movement with speech."""
+
     exit_commands = {
         "goodbye",
         "bye bye",
         "bye padton",
         "stop talking",
-        "go to sleep",
+        "go to sleep"
     }
 
     while True:
         input_text = ""
         output_text = ""
+        movement_active = False
 
         async for response in session.receive():
             content = response.server_content
+
             if not content:
                 continue
 
@@ -350,16 +388,34 @@ async def receive_live_responses(
 
             if content.model_turn:
                 for part in content.model_turn.parts:
+
                     if part.inline_data and part.inline_data.data:
+
+                        # START MOVEMENT BEFORE SPEAKING
+                        if not movement_active:
+                            await asyncio.to_thread(toggle_move)
+                            movement_active = True
+
                         await audio_queue.put(part.inline_data.data)
 
             if content.interrupted:
-                # Discard queued audio from a response that was interrupted.
+
+                # Discard audio that hasn't started playing
                 while not audio_queue.empty():
                     try:
                         audio_queue.get_nowait()
+                        audio_queue.task_done()
                     except asyncio.QueueEmpty:
                         break
+
+                # Finish any audio already buffered by the speaker
+                await audio_queue.put(b"")
+                await audio_queue.join()
+
+                # STOP MOVEMENT
+                if movement_active:
+                    await asyncio.to_thread(toggle_move)
+                    movement_active = False
 
             if content.turn_complete:
                 break
@@ -370,13 +426,23 @@ async def receive_live_responses(
         if output_text.strip():
             print("\nPadton:", output_text.strip())
 
+        # Wait until all audio has actually finished playing
+        await audio_queue.put(b"")
+        await audio_queue.join()
+
+        # STOP MOVEMENT AFTER SPEECH FINISHES
+        if movement_active:
+            await asyncio.to_thread(toggle_move)
+            movement_active = False
+
         normalized_text = input_text.lower().strip().rstrip(".!?")
-        if normalized_text in exit_commands and not farewell_started.is_set():
-            exit_requested.set()
+
+        if normalized_text in exit_commands:
+            if not farewell_started.is_set():
+                exit_requested.set()
 
         if farewell_started.is_set():
             farewell_complete.set()
-
 
 # ============================================================
 # MAIN CONVERSATION LOOP
