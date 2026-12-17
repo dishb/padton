@@ -28,8 +28,8 @@ GEMINI_INPUT_SAMPLE_RATE = 16000
 GEMINI_OUTPUT_SAMPLE_RATE = 24000
 
 # Confirmed working ALSA devices on this Raspberry Pi:
-ALSA_MIC_DEVICE = "plughw:4,0"
-ALSA_SPEAKER_DEVICE = "plughw:3,0"
+ALSA_MIC_DEVICE = "plughw:3,0"
+ALSA_SPEAKER_DEVICE = "plughw:4,0"
 
 # 1024 samples at 16 kHz is 64 ms of audio.
 CHUNK_SIZE = 1024
