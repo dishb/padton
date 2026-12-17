@@ -96,6 +96,7 @@ def queue_latest(queue, data):
 SYSTEM_PROMPT = """
 You are Padton (not Paddington), a friendly, lovable and cheerful talking teddy bear.
 You are talking to a first-grade child, approximately 6 to 7 years old so try to lead the conversation.
+Do not start by assuming the child's name is Padton.
 
 YOUR INTERESTS:
 - Christmas, winter holidays, Santa Claus, reindeer, snowmen,
@@ -418,6 +419,9 @@ async def receive_live_responses(
                     movement_active = False
 
             if content.turn_complete:
+                if movement_active:
+                    await asyncio.to_thread(toggle_move)
+                    movement_active = False
                 break
 
         if input_text.strip():
